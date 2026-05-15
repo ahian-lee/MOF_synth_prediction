@@ -239,7 +239,7 @@ class BatchThermalPredictor:
         pred = float(self.y_scaler.inverse_transform(pred_scaled)[0][0])
         return round(pred, 1), matched
 
-    def predict_single(self, cif_path, cleanup=True):
+    def predict_single(self, cif_path, cleanup=True, enable_repair=True):
         cif_path = Path(cif_path).resolve()
         name = cif_path.stem
         temp_dir = self.output_dir / f"temp_{name}"
@@ -252,14 +252,36 @@ class BatchThermalPredictor:
 
         geo_data = self._run_zeopp(cif_copy, temp_dir, name)
         success, error = self._generate_rac_features(cif_copy, temp_dir, name)
+        thermal_input_mode = "original"
+
+        if not success and enable_repair:
+            repair_strategies = self._get_repair_strategies(cif_copy, temp_dir, name)
+
+            for strategy_name, repaired_cif in repair_strategies:
+                if repaired_cif is None or not Path(repaired_cif).exists():
+                    continue
+                # Clean intermediate CSV files from prior failed attempts
+                for csv_file in temp_dir.glob("*descriptors*.csv"):
+                    csv_file.unlink()
+                for log_file in temp_dir.glob("*.log"):
+                    log_file.unlink()
+                # Overwrite cif_copy with repaired version
+                shutil.copy(repaired_cif, str(cif_copy))
+                success, error = self._generate_rac_features(cif_copy, temp_dir, name)
+                if success:
+                    thermal_input_mode = strategy_name
+                    break
+
         if not success:
-            return {"name": name, "status": "FAILED", "reason": f"rac: {error}"}
+            return {"name": name, "status": "FAILED", "reason": f"rac: {error}",
+                    "thermal_input_mode": thermal_input_mode}
 
         try:
             feature_dict = self._build_feature_dict(temp_dir, geo_data)
             prediction, matched = self._predict(feature_dict)
         except Exception as exc:
-            return {"name": name, "status": "FAILED", "reason": str(exc)}
+            return {"name": name, "status": "FAILED", "reason": str(exc),
+                    "thermal_input_mode": thermal_input_mode}
         finally:
             if cleanup and temp_dir.exists():
                 shutil.rmtree(temp_dir)
@@ -269,7 +291,14 @@ class BatchThermalPredictor:
             "status": "SUCCESS",
             "thermal_stability_C": prediction,
             "matched_features": matched,
+            "thermal_input_mode": thermal_input_mode,
         }
+
+    @staticmethod
+    def _get_repair_strategies(cif_copy, temp_dir, name):
+        """Return list of (strategy_name, repaired_cif_path) tuples to try."""
+        from thermal_repair import get_repair_strategies
+        return get_repair_strategies(cif_copy, temp_dir, name)
 
     def predict_batch(self, cif_folder, output_csv):
         cif_folder = Path(cif_folder).resolve()
